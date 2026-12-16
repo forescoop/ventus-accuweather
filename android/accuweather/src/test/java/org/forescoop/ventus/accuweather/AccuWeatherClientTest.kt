@@ -356,6 +356,8 @@ class AccuWeatherClientTest {
         assertEquals("Data from AccuWeather", AccuWeatherForecastProvider.ATTRIBUTION)
         assertEquals("https://www.accuweather.com", AccuWeatherForecastProvider.ATTRIBUTION_URL)
         assertEquals("https://developer.accuweather.com", AccuWeatherForecastProvider.API_KEY_URL)
+        assertTrue(AccuWeatherForecastProvider.LOGO != 0)
+        assertTrue(AccuWeatherForecastProvider.LOGO_STACKED != AccuWeatherForecastProvider.LOGO)
         assertTrue(runCatching { runBlocking { provider.searchPlaces("Bariloche", "es") } }.exceptionOrNull() is AccuWeatherException)
     }
 

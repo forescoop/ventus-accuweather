@@ -31,6 +31,8 @@ class AccuWeatherForecastProvider(
         const val ATTRIBUTION = "Data from AccuWeather"
         const val ATTRIBUTION_URL = "https://www.accuweather.com"
         const val API_KEY_URL = "https://developer.accuweather.com"
+        val LOGO: Int = R.drawable.accuweather_logo
+        val LOGO_STACKED: Int = R.drawable.accuweather_logo_stacked
 
         fun create(context: Context, apiKey: () -> String?): AccuWeatherForecastProvider =
             AccuWeatherForecastProvider(
