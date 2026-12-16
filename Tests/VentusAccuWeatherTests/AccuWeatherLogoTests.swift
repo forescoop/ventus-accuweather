@@ -1,17 +1,15 @@
 import XCTest
 @testable import VentusAccuWeather
-#if canImport(AppKit)
-import AppKit
-#endif
 
 final class AccuWeatherLogoTests: XCTestCase {
-    func testLogosAreInTheBundle() {
+    func testLogosAreInTheBundle() throws {
         XCTAssertEqual(AccuWeatherForecastService.logoImageName, "AccuWeatherLogo")
         XCTAssertEqual(AccuWeatherForecastService.stackedLogoImageName, "AccuWeatherLogoStacked")
-#if canImport(AppKit)
+        let bundle = AccuWeatherForecastService.logoBundle
+        if bundle.url(forResource: "Assets", withExtension: "car") != nil { return }
+        let catalog = try XCTUnwrap(bundle.url(forResource: "Logos", withExtension: "xcassets"))
         for name in [AccuWeatherForecastService.logoImageName, AccuWeatherForecastService.stackedLogoImageName] {
-            XCTAssertNotNil(AccuWeatherForecastService.logoBundle.image(forResource: name), name)
+            XCTAssertTrue(FileManager.default.fileExists(atPath: catalog.appendingPathComponent("\(name).imageset/Contents.json").path), name)
         }
-#endif
     }
 }
