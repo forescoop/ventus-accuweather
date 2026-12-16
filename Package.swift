@@ -21,7 +21,8 @@ let package = Package(
         .target(
             name: "VentusAccuWeather",
             dependencies: [.product(name: "Ventus", package: "ventus-core")],
-            path: "Sources/VentusAccuWeather"),
+            path: "Sources/VentusAccuWeather",
+            resources: [.process("Resources")]),
         .testTarget(
             name: "VentusAccuWeatherTests",
             dependencies: ["VentusAccuWeather", .product(name: "Ventus", package: "ventus-core")],
