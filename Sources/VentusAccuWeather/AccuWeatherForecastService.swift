@@ -11,6 +11,7 @@ public enum AccuWeatherError: Error, Equatable {
     case invalidResponse
     case locationNotFound
     case searchUnavailable
+    case monthlyLimitReached
 }
 
 public struct AccuWeatherForecastService: ForecastProviding {
@@ -21,6 +22,7 @@ public struct AccuWeatherForecastService: ForecastProviding {
     private let apiKey: @Sendable () -> String?
     private let language: @Sendable () -> String
     private let cache: AccuWeatherCache
+    private let usage: AccuWeatherUsage
     private let now: @Sendable () -> Date
     private let delays: [Duration]
     private let transport: Transport
@@ -29,6 +31,7 @@ public struct AccuWeatherForecastService: ForecastProviding {
         apiKey: @escaping @Sendable () -> String?,
         language: @escaping @Sendable () -> String = { AccuWeatherModel.currentLanguage },
         cache: AccuWeatherCache = .shared,
+        usage: AccuWeatherUsage = .shared,
         now: @escaping @Sendable () -> Date = { Date() },
         delays: [Duration] = [.seconds(1), .seconds(3)],
         transport: @escaping Transport = urlSessionTransport
@@ -36,6 +39,7 @@ public struct AccuWeatherForecastService: ForecastProviding {
         self.apiKey = apiKey
         self.language = language
         self.cache = cache
+        self.usage = usage
         self.now = now
         self.delays = delays
         self.transport = transport
@@ -56,6 +60,9 @@ public struct AccuWeatherForecastService: ForecastProviding {
         AccuWeatherModel.catalog.map { ForecastModelInfo(id: $0.id, name: $0.name, provider: $0.provider, summary: $0.summary) }
     }
     public var defaultModelIDs: [String] { AccuWeatherModel.defaultModels }
+    public var callsThisMonth: Int { usage.callsThisMonth }
+    public var monthlyLimit: Int { usage.monthlyLimit }
+    public var remainingFromServer: Int? { usage.remainingFromServer }
 
     public func forecast(at location: ForecastLocation, modelIDs: [String]) async throws -> SpotForecast? {
         guard let map = try await forecastMap(at: location) else { return nil }
@@ -115,7 +122,8 @@ public struct AccuWeatherForecastService: ForecastProviding {
 
     func hourly(locationKey: String, language: String, key: String) async throws -> Data {
         let lengths = AccuWeatherForecastTranslator.hourlyLengths
-        let known = await cache.hours(for: key)
+        let fingerprint = AccuWeatherUsage.fingerprint(key)
+        let known = usage.planHours(fingerprint: fingerprint)
         let candidates = known.map { hours in lengths.filter { $0 <= hours } } ?? lengths
         for hours in candidates {
             guard let url = AccuWeatherForecastTranslator.hourlyURL(locationKey: locationKey, hours: hours, language: language) else {
@@ -126,7 +134,7 @@ public struct AccuWeatherForecastService: ForecastProviding {
                 let (data, response) = try await fetch(url, key: key)
                 let expires = AccuWeatherCache.httpDate(response.value(forHTTPHeaderField: "Expires"))
                 await cache.storeForecast(data, for: url, expires: expires, now: now())
-                await cache.storeHours(hours, for: key)
+                usage.storePlanHours(hours, fingerprint: fingerprint)
                 return data
             } catch AccuWeatherError.forbidden {
                 Self.logger.notice("The \(hours, privacy: .public)-hour forecast is not in this plan")
@@ -143,9 +151,19 @@ public struct AccuWeatherForecastService: ForecastProviding {
         request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
         request.setValue("gzip,deflate", forHTTPHeaderField: "Accept-Encoding")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
+        let fingerprint = AccuWeatherUsage.fingerprint(key)
         do {
             return try await Self.retrying(delays: delays) {
+                do {
+                    try usage.reserveCall(fingerprint: fingerprint)
+                } catch {
+                    Self.logger.error("Monthly AccuWeather call budget reached (\(usage.callsThisMonth, privacy: .public) of \(usage.monthlyLimit, privacy: .public))")
+                    throw error
+                }
                 let (data, response) = try await transport(request)
+                if let remaining = response.value(forHTTPHeaderField: "RateLimit-Remaining").flatMap({ Int($0.trimmingCharacters(in: .whitespaces)) }) {
+                    usage.recordRemaining(remaining, fingerprint: fingerprint)
+                }
                 guard (200..<300).contains(response.statusCode) else {
                     Self.logger.error("HTTP \(response.statusCode, privacy: .public): \(Self.preview(data), privacy: .private) for \(url.absoluteString, privacy: .private)")
                     throw Self.error(status: response.statusCode)

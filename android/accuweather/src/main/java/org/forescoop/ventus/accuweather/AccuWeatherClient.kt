@@ -20,14 +20,13 @@ open class AccuWeatherException(val statusCode: Int?, message: String) : IOExcep
 
 class AccuWeatherMissingKeyException : AccuWeatherException(null, "No AccuWeather API key")
 
-data class AccuWeatherResponse(val code: Int, val body: String, val expires: String? = null)
+data class AccuWeatherResponse(val code: Int, val body: String, val expires: String? = null, val remaining: Int? = null)
 
 class AccuWeatherCache {
     data class Entry(val body: String, val expiresMillis: Long)
 
     private val forecasts = ConcurrentHashMap<String, Entry>()
     private val locations = ConcurrentHashMap<String, Entry>()
-    private val planHours = ConcurrentHashMap<String, Int>()
 
     fun forecast(url: String, now: Long): String? {
         val entry = forecasts[url] ?: return null
@@ -49,20 +48,13 @@ class AccuWeatherCache {
         locations[coordinate] = Entry(body, now + LOCATION_LIFETIME_MILLIS)
     }
 
-    fun hours(apiKey: String): Int? = planHours[apiKey]
-
-    fun storeHours(apiKey: String, hours: Int) {
-        planHours[apiKey] = hours
-    }
-
     fun clear() {
         forecasts.clear()
         locations.clear()
-        planHours.clear()
     }
 
     companion object {
-        const val MINIMUM_FORECAST_LIFETIME_MILLIS = 30 * 60 * 1000L
+        const val MINIMUM_FORECAST_LIFETIME_MILLIS = 60 * 60 * 1000L
         const val MAXIMUM_FORECAST_LIFETIME_MILLIS = 14 * 24 * 3600 * 1000L
         const val LOCATION_LIFETIME_MILLIS = 90 * 24 * 3600 * 1000L
 
@@ -79,6 +71,7 @@ open class AccuWeatherClient(
         .readTimeout(20, TimeUnit.SECONDS)
         .build(),
     private val cache: AccuWeatherCache = AccuWeatherCache.shared,
+    val usage: AccuWeatherUsage = AccuWeatherUsage(),
     private val clock: () -> Long = System::currentTimeMillis,
     private val retryDelaysMillis: List<Long> = listOf(1_000, 3_000)
 ) {
@@ -94,7 +87,8 @@ open class AccuWeatherClient(
     }
 
     suspend fun hourly(locationKey: String, language: String, apiKey: String): JsonArray {
-        val known = cache.hours(apiKey)
+        val fingerprint = AccuWeatherUsage.fingerprint(apiKey)
+        val known = usage.planHours(fingerprint)
         val candidates = AccuWeatherTranslator.HOURLY_LENGTHS.filter { known == null || it <= known }
         for (hours in candidates) {
             val url = AccuWeatherTranslator.hourlyUrl(locationKey, hours, language)
@@ -108,16 +102,21 @@ open class AccuWeatherClient(
             }
             val items = parseArray(response.body)
             cache.storeForecast(key, response.body, httpDate(response.expires), clock())
-            cache.storeHours(apiKey, hours)
+            usage.storePlanHours(hours, fingerprint)
             return items
         }
         throw AccuWeatherException(403, "No hourly forecast in this AccuWeather plan")
     }
 
-    suspend fun fetch(url: HttpUrl, apiKey: String): AccuWeatherResponse = retrying {
-        val response = send(url, apiKey)
-        if (response.code !in 200..299) throw AccuWeatherException(response.code, message(response.code))
-        response
+    suspend fun fetch(url: HttpUrl, apiKey: String): AccuWeatherResponse {
+        val fingerprint = AccuWeatherUsage.fingerprint(apiKey)
+        return retrying {
+            usage.reserveCall(fingerprint)
+            val response = send(url, apiKey)
+            response.remaining?.let { usage.recordRemaining(it, fingerprint) }
+            if (response.code !in 200..299) throw AccuWeatherException(response.code, message(response.code))
+            response
+        }
     }
 
     private suspend fun retrying(operation: suspend () -> AccuWeatherResponse): AccuWeatherResponse {
@@ -141,7 +140,10 @@ open class AccuWeatherClient(
             .header("Accept", "application/json")
             .build()
         http.newCall(request).execute().use { response ->
-            AccuWeatherResponse(response.code, response.body?.string().orEmpty(), response.header("Expires"))
+            AccuWeatherResponse(
+                response.code, response.body?.string().orEmpty(), response.header("Expires"),
+                response.header("RateLimit-Remaining")?.trim()?.toIntOrNull()
+            )
         }
     }
 

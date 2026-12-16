@@ -14,6 +14,8 @@ import java.util.Locale
 
 class AccuWeatherRepository(private val client: AccuWeatherClient = AccuWeatherClient()) {
 
+    val usage: AccuWeatherUsage get() = client.usage
+
     suspend fun forecast(
         apiKey: String?,
         latitude: Double,

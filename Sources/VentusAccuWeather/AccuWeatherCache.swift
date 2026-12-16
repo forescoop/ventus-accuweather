@@ -7,13 +7,12 @@ public actor AccuWeatherCache {
     }
 
     public static let shared = AccuWeatherCache()
-    public static let minimumForecastLifetime: TimeInterval = 30 * 60
+    public static let minimumForecastLifetime: TimeInterval = 60 * 60
     public static let maximumForecastLifetime: TimeInterval = 14 * 24 * 3600
     public static let locationLifetime: TimeInterval = 90 * 24 * 3600
 
     private var forecasts = [URL: Entry]()
     private var locations = [String: Entry]()
-    private var planHours = [String: Int]()
 
     public init() {}
 
@@ -40,18 +39,9 @@ public actor AccuWeatherCache {
         locations[coordinate] = Entry(data: data, expires: now.addingTimeInterval(Self.locationLifetime))
     }
 
-    public func hours(for apiKey: String) -> Int? {
-        planHours[apiKey]
-    }
-
-    public func storeHours(_ hours: Int, for apiKey: String) {
-        planHours[apiKey] = hours
-    }
-
     public func removeAll() {
         forecasts.removeAll()
         locations.removeAll()
-        planHours.removeAll()
     }
 
     static func forecastExpiry(_ expires: Date?, now: Date) -> Date {

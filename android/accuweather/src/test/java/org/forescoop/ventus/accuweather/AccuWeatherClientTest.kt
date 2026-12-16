@@ -27,8 +27,10 @@ class AccuWeatherClientTest {
         clock: () -> Long = { 1_797_163_200_000L },
         private val geopositionStatus: Int = 200,
         private val expires: String? = null,
-        private val hourlyStatus: (Int) -> Int = { 200 }
-    ) : AccuWeatherClient(cache = cache, clock = clock, retryDelaysMillis = listOf(0, 0)) {
+        private val hourlyStatus: (Int) -> Int = { 200 },
+        usage: AccuWeatherUsage = AccuWeatherUsage(InMemoryAccuWeatherUsageStore(), clock = clock),
+        private val remaining: () -> Int? = { null }
+    ) : AccuWeatherClient(cache = cache, usage = usage, clock = clock, retryDelaysMillis = listOf(0, 0)) {
         val sent = mutableListOf<HttpUrl>()
         val keys = mutableListOf<String>()
 
@@ -37,11 +39,11 @@ class AccuWeatherClientTest {
             keys.add(apiKey)
             val path = url.encodedPath
             if ("geoposition" in path) {
-                return AccuWeatherResponse(geopositionStatus, if (geopositionStatus == 200) geoposition else """{"Code":"Unauthorized"}""")
+                return AccuWeatherResponse(geopositionStatus, if (geopositionStatus == 200) geoposition else """{"Code":"Unauthorized"}""", remaining = remaining())
             }
             val hours = url.pathSegments.first { it.endsWith("hour") }.removeSuffix("hour").toInt()
             val status = hourlyStatus(hours)
-            return AccuWeatherResponse(status, if (status == 200) hourly else "", expires)
+            return AccuWeatherResponse(status, if (status == 200) hourly else "", expires, remaining())
         }
     }
 
@@ -141,7 +143,7 @@ class AccuWeatherClientTest {
             ),
             paths(client)
         )
-        assertEquals(24, cache.hours(apiKey))
+        assertEquals(24, client.usage.planHours(AccuWeatherUsage.fingerprint(apiKey)))
         now += 3_600_000L
         provider(client).forecast(bariloche)
         assertEquals(5, client.sent.size)
@@ -192,10 +194,128 @@ class AccuWeatherClientTest {
     }
 
     @Test
+    fun countsEverySentRequestButNotCacheHits() = runBlocking {
+        val client = FakeClient(hourlyStatus = { if (it > 12) 403 else 200 })
+        provider(client).forecast(bariloche)
+        assertEquals(5, client.usage.callsThisMonth)
+        provider(client).forecast(bariloche)
+        assertEquals(5, client.usage.callsThisMonth)
+        assertEquals(5, client.sent.size)
+        assertEquals(14_000, client.usage.monthlyLimit)
+        assertNull(client.usage.remainingFromServer)
+        val provider = provider(client)
+        assertEquals(5, provider.callsThisMonth)
+        assertEquals(14_000, provider.monthlyLimit)
+        assertNull(provider.remainingFromServer)
+    }
+
+    @Test
+    fun retriesAndRejectionsAreCounted() {
+        var attempts = 0
+        val usage = AccuWeatherUsage(InMemoryAccuWeatherUsageStore(), clock = { 1_797_163_200_000L })
+        runBlocking { provider(FakeClient(usage = usage, hourlyStatus = { if (++attempts < 3) 503 else 200 })).forecast(bariloche) }
+        assertEquals(4, usage.callsThisMonth)
+        assertThrows<AccuWeatherException> { runBlocking { provider(FakeClient(usage = usage, geopositionStatus = 401)).forecast(bariloche) } }
+        assertEquals(5, usage.callsThisMonth)
+    }
+
+    @Test
+    fun theMonthlyLimitStopsTheNetwork() = runBlocking {
+        val clock = { 1_797_163_200_000L }
+        val client = FakeClient(clock = clock, usage = AccuWeatherUsage(InMemoryAccuWeatherUsageStore(), 2, clock))
+        provider(client).forecast(bariloche)
+        assertEquals(2, client.usage.callsThisMonth)
+        assertThrows<AccuWeatherMonthlyLimitException> { runBlocking { provider(client).forecast(ForecastLocation(-34.6, -58.4, "Buenos Aires")) } }
+        assertEquals(2, client.sent.size)
+        assertEquals(2, client.usage.callsThisMonth)
+        provider(client).forecast(bariloche)
+        assertEquals(2, client.sent.size)
+    }
+
+    @Test
+    fun theCountResetsWhenTheMonthChanges() = runBlocking {
+        var now = 1_798_761_540_000L
+        val usage = AccuWeatherUsage(InMemoryAccuWeatherUsageStore(), 2) { now }
+        val client = FakeClient(clock = { now }, usage = usage)
+        provider(client).forecast(bariloche)
+        assertEquals(2, usage.callsThisMonth)
+        now = 1_798_761_600_000L
+        assertEquals(0, usage.callsThisMonth)
+        provider(client).forecast(ForecastLocation(-34.6, -58.4, "Buenos Aires"))
+        assertEquals(1, usage.callsThisMonth)
+        assertEquals("2026-12", AccuWeatherUsage.month(1_798_761_540_000L))
+        assertEquals("2027-01", AccuWeatherUsage.month(1_798_761_600_000L))
+    }
+
+    @Test
+    fun serverRemainingZeroStopsTheNetwork() = runBlocking {
+        var now = 1_797_163_200_000L
+        val usage = AccuWeatherUsage(InMemoryAccuWeatherUsageStore()) { now }
+        val client = FakeClient(clock = { now }, usage = usage, hourlyStatus = { 403 }, remaining = { 0 })
+        assertThrows<AccuWeatherMonthlyLimitException> { runBlocking { provider(client).forecast(bariloche) } }
+        assertEquals(1, client.sent.size)
+        assertEquals(0, usage.remainingFromServer)
+        val other = FakeClient(clock = { now }, usage = usage, remaining = { 41 })
+        provider(other, "another-key").forecast(bariloche)
+        assertEquals(41, usage.remainingFromServer)
+        now += 24 * 3_600_000L
+        val nextDay = FakeClient(clock = { now }, usage = usage, remaining = { 5 })
+        provider(nextDay).forecast(bariloche)
+        assertEquals(2, nextDay.sent.size)
+    }
+
+    @Test
+    fun rememberedPlanLengthSurvivesARelaunch() = runBlocking {
+        val store = InMemoryAccuWeatherUsageStore()
+        provider(FakeClient(usage = AccuWeatherUsage(store), hourlyStatus = { if (it > 12) 403 else 200 })).forecast(bariloche)
+        val relaunched = FakeClient(usage = AccuWeatherUsage(store), hourlyStatus = { if (it > 12) 403 else 200 })
+        provider(relaunched).forecast(bariloche)
+        assertEquals(listOf("/locations/v1/cities/geoposition/search", "/forecasts/v1/hourly/12hour/5857"), paths(relaunched))
+    }
+
+    @Test
+    fun rememberedShortestLengthForbiddenDoesNotTryLongerOnes() {
+        val usage = AccuWeatherUsage(InMemoryAccuWeatherUsageStore()).apply { storePlanHours(12, AccuWeatherUsage.fingerprint(apiKey)) }
+        val client = FakeClient(usage = usage, hourlyStatus = { 403 })
+        val error = assertThrows<AccuWeatherException> { runBlocking { provider(client).forecast(bariloche) } }
+        assertEquals(403, error.statusCode)
+        assertEquals(listOf("/locations/v1/cities/geoposition/search", "/forecasts/v1/hourly/12hour/5857"), paths(client))
+    }
+
+    @Test
+    fun rememberedLengthStepsDownWhenForbidden() = runBlocking {
+        val usage = AccuWeatherUsage(InMemoryAccuWeatherUsageStore()).apply { storePlanHours(72, AccuWeatherUsage.fingerprint(apiKey)) }
+        val client = FakeClient(usage = usage, hourlyStatus = { if (it > 24) 403 else 200 })
+        provider(client).forecast(bariloche)
+        assertEquals(listOf("/forecasts/v1/hourly/72hour/5857", "/forecasts/v1/hourly/24hour/5857"), paths(client).drop(1))
+        assertEquals(24, usage.planHours(AccuWeatherUsage.fingerprint(apiKey)))
+    }
+
+    @Test
+    fun fingerprintNeverContainsTheKey() {
+        listOf(apiKey, "abc", "0123456789abcdef", "0123456789abcdef0123456789abcdef").forEach { key ->
+            val fingerprint = AccuWeatherUsage.fingerprint(key)
+            assertEquals(16, fingerprint.length)
+            assertFalse(fingerprint == key)
+            assertFalse(key in fingerprint)
+            assertTrue(fingerprint.all { it in "0123456789abcdef" })
+        }
+        assertEquals("ba7816bf8f01cfea", AccuWeatherUsage.fingerprint("abc"))
+        val store = InMemoryAccuWeatherUsageStore()
+        val client = FakeClient(usage = AccuWeatherUsage(store), remaining = { 9 })
+        runBlocking { provider(client).forecast(bariloche) }
+        assertTrue(store.entries().isNotEmpty())
+        store.entries().forEach { (key, value) ->
+            assertFalse(apiKey in key)
+            assertFalse(apiKey in value.toString())
+        }
+    }
+
+    @Test
     fun forecastLifetimeIsClamped() {
         val now = 1_797_163_200_000L
-        assertEquals(now + 30 * 60_000L, AccuWeatherCache.forecastExpiry(null, now))
-        assertEquals(now + 30 * 60_000L, AccuWeatherCache.forecastExpiry(now + 60_000L, now))
+        assertEquals(now + 60 * 60_000L, AccuWeatherCache.forecastExpiry(null, now))
+        assertEquals(now + 60 * 60_000L, AccuWeatherCache.forecastExpiry(now + 60_000L, now))
         assertEquals(now + 3_600_000L, AccuWeatherCache.forecastExpiry(now + 3_600_000L, now))
         assertEquals(now + 14 * 24 * 3_600_000L, AccuWeatherCache.forecastExpiry(now + 60 * 24 * 3_600_000L, now))
     }

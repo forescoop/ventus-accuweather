@@ -1,5 +1,6 @@
 package org.forescoop.ventus.accuweather
 
+import android.content.Context
 import org.forescoop.ventus.data.model.SpotForecast
 import org.forescoop.ventus.data.provider.ForecastLocation
 import org.forescoop.ventus.data.provider.ForecastModelInfo
@@ -21,10 +22,20 @@ class AccuWeatherForecastProvider(
     override suspend fun searchPlaces(query: String, languageCode: String): List<ForecastLocation> =
         throw AccuWeatherException(null, "AccuWeather place search is not used")
 
+    val callsThisMonth: Int get() = repository.usage.callsThisMonth
+    val monthlyLimit: Int get() = repository.usage.monthlyLimit
+    val remainingFromServer: Int? get() = repository.usage.remainingFromServer
+
     companion object {
         const val ID = "accuweather"
         const val ATTRIBUTION = "Data from AccuWeather"
         const val ATTRIBUTION_URL = "https://www.accuweather.com"
         const val API_KEY_URL = "https://developer.accuweather.com"
+
+        fun create(context: Context, apiKey: () -> String?): AccuWeatherForecastProvider =
+            AccuWeatherForecastProvider(
+                apiKey,
+                AccuWeatherRepository(AccuWeatherClient(usage = AccuWeatherUsage(SharedPreferencesAccuWeatherUsageStore.from(context))))
+            )
     }
 }

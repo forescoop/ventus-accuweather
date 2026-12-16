@@ -6,30 +6,50 @@ final class AccuWeatherForecastServiceTests: XCTestCase {
     private let bariloche = ForecastLocation(latitude: -41.1281, longitude: -71.348, name: "Bariloche", region: "Río Negro", country: "Argentina", timeZone: "America/Argentina/Salta")
     private let apiKey = "secret-key-123"
 
-    private static func response(_ url: URL?, _ status: Int, expires: String? = nil) -> HTTPURLResponse {
-        HTTPURLResponse(url: url ?? URL(string: "https://dataservice.accuweather.com")!, statusCode: status, httpVersion: "HTTP/1.1", headerFields: expires.map { ["Expires": $0] } ?? [:])!
+    private var suites = [String]()
+
+    override func tearDown() {
+        suites.forEach { UserDefaults().removePersistentDomain(forName: $0) }
+        suites.removeAll()
+        super.tearDown()
+    }
+
+    private func usage(limit: Int = AccuWeatherUsage.defaultMonthlyLimit, clock: Clock = Clock(Date(timeIntervalSince1970: 1_797_163_200))) -> AccuWeatherUsage {
+        let name = "AccuWeatherTests.\(UUID().uuidString)"
+        suites.append(name)
+        return AccuWeatherUsage(defaults: UserDefaults(suiteName: name)!, monthlyLimit: limit, now: { clock.now })
+    }
+
+    private static func response(_ url: URL?, _ status: Int, expires: String? = nil, remaining: Int? = nil) -> HTTPURLResponse {
+        var headers = [String: String]()
+        headers["Expires"] = expires
+        headers["RateLimit-Remaining"] = remaining.map(String.init)
+        return HTTPURLResponse(url: url ?? URL(string: "https://dataservice.accuweather.com")!, statusCode: status, httpVersion: "HTTP/1.1", headerFields: headers)!
     }
 
     private func service(
         key: String? = "secret-key-123",
         cache: AccuWeatherCache = AccuWeatherCache(),
         clock: Clock = Clock(Date(timeIntervalSince1970: 1_797_163_200)),
+        usage: AccuWeatherUsage? = nil,
         recorder: RequestRecorder,
         hourlyStatus: @escaping @Sendable (Int) -> Int = { _ in 200 },
         geopositionStatus: Int = 200,
-        expires: String? = nil
+        expires: String? = nil,
+        remaining: @escaping @Sendable () -> Int? = { nil }
     ) throws -> AccuWeatherForecastService {
         let geoposition = try RecordedResponseTests.fixtureData(RecordedResponseTests.geopositionFixture)
         let hourly = try RecordedResponseTests.fixtureData()
-        return AccuWeatherForecastService(apiKey: { key }, language: { "en" }, cache: cache, now: { clock.now }, delays: [.zero, .zero]) { request in
+        let usage = usage ?? self.usage(clock: clock)
+        return AccuWeatherForecastService(apiKey: { key }, language: { "en" }, cache: cache, usage: usage, now: { clock.now }, delays: [.zero, .zero]) { request in
             await recorder.append(request)
             let path = request.url?.path ?? ""
             if path.contains("geoposition") {
-                return (geopositionStatus == 200 ? geoposition : Data(#"{"Code":"Unauthorized"}"#.utf8), Self.response(request.url, geopositionStatus))
+                return (geopositionStatus == 200 ? geoposition : Data(#"{"Code":"Unauthorized"}"#.utf8), Self.response(request.url, geopositionStatus, remaining: remaining()))
             }
             let hours = Int(path.components(separatedBy: "/").first { $0.hasSuffix("hour") }?.dropLast(4) ?? "") ?? 0
             let status = hourlyStatus(hours)
-            return (status == 200 ? hourly : Data(), Self.response(request.url, status, expires: expires))
+            return (status == 200 ? hourly : Data(), Self.response(request.url, status, expires: expires, remaining: remaining()))
         }
     }
 
@@ -90,7 +110,8 @@ final class AccuWeatherForecastServiceTests: XCTestCase {
         let recorder = RequestRecorder()
         let cache = AccuWeatherCache()
         let clock = Clock(Date(timeIntervalSince1970: 1_797_163_200))
-        let service = try service(cache: cache, clock: clock, recorder: recorder, hourlyStatus: { $0 > 24 ? 403 : 200 })
+        let usage = usage(clock: clock)
+        let service = try service(cache: cache, clock: clock, usage: usage, recorder: recorder, hourlyStatus: { $0 > 24 ? 403 : 200 })
         _ = try await service.forecast(at: bariloche, modelIDs: [])
         var paths = await recorder.requests.compactMap { $0.url?.path }
         XCTAssertEqual(paths, [
@@ -99,7 +120,7 @@ final class AccuWeatherForecastServiceTests: XCTestCase {
             "/forecasts/v1/hourly/72hour/5857",
             "/forecasts/v1/hourly/24hour/5857",
         ])
-        let remembered = await cache.hours(for: apiKey)
+        let remembered = usage.planHours(fingerprint: AccuWeatherUsage.fingerprint(apiKey))
         XCTAssertEqual(remembered, 24)
         clock.now = clock.now.addingTimeInterval(3600)
         _ = try await service.forecast(at: bariloche, modelIDs: [])
@@ -155,10 +176,141 @@ final class AccuWeatherForecastServiceTests: XCTestCase {
         XCTAssertEqual(count, 3)
     }
 
+    func testCountsEverySentRequestButNotCacheHits() async throws {
+        let recorder = RequestRecorder()
+        let usage = usage()
+        let service = try service(usage: usage, recorder: recorder, hourlyStatus: { $0 > 12 ? 403 : 200 })
+        _ = try await service.forecast(at: bariloche, modelIDs: [])
+        XCTAssertEqual(usage.callsThisMonth, 5)
+        _ = try await service.forecast(at: bariloche, modelIDs: [])
+        XCTAssertEqual(usage.callsThisMonth, 5)
+        let count = await recorder.requests.count
+        XCTAssertEqual(count, 5)
+        XCTAssertEqual(usage.monthlyLimit, 14_000)
+        XCTAssertNil(usage.remainingFromServer)
+        XCTAssertEqual(service.callsThisMonth, 5)
+        XCTAssertEqual(service.monthlyLimit, 14_000)
+        XCTAssertNil(service.remainingFromServer)
+    }
+
+    func testRetriesAndRejectionsAreCounted() async throws {
+        let attempts = Counter()
+        let usage = usage()
+        let service = try service(usage: usage, recorder: RequestRecorder(), hourlyStatus: { _ in attempts.next() < 3 ? 503 : 200 })
+        _ = try await service.forecast(at: bariloche, modelIDs: [])
+        XCTAssertEqual(usage.callsThisMonth, 4)
+        let rejected = usage
+        let unauthorized = try self.service(usage: rejected, recorder: RequestRecorder(), geopositionStatus: 401)
+        await XCTAssertThrowsAsync(try await unauthorized.forecast(at: self.bariloche, modelIDs: []), AccuWeatherError.unauthorized)
+        XCTAssertEqual(rejected.callsThisMonth, 5)
+    }
+
+    func testTheMonthlyLimitStopsTheNetwork() async throws {
+        let recorder = RequestRecorder()
+        let usage = usage(limit: 2)
+        let cache = AccuWeatherCache()
+        let service = try service(cache: cache, usage: usage, recorder: recorder)
+        _ = try await service.forecast(at: bariloche, modelIDs: [])
+        XCTAssertEqual(usage.callsThisMonth, 2)
+        let elsewhere = ForecastLocation(latitude: -34.6, longitude: -58.4, name: "Buenos Aires")
+        await XCTAssertThrowsAsync(try await service.forecast(at: elsewhere, modelIDs: []), AccuWeatherError.monthlyLimitReached)
+        let count = await recorder.requests.count
+        XCTAssertEqual(count, 2)
+        XCTAssertEqual(usage.callsThisMonth, 2)
+        let cached = try await service.forecast(at: bariloche, modelIDs: [])
+        XCTAssertNotNil(cached)
+    }
+
+    func testTheCountResetsWhenTheMonthChanges() async throws {
+        let clock = Clock(Date(timeIntervalSince1970: 1_798_761_540))
+        let usage = usage(limit: 2, clock: clock)
+        let recorder = RequestRecorder()
+        let service = try service(cache: AccuWeatherCache(), clock: clock, usage: usage, recorder: recorder)
+        _ = try await service.forecast(at: bariloche, modelIDs: [])
+        XCTAssertEqual(usage.callsThisMonth, 2)
+        clock.now = Date(timeIntervalSince1970: 1_798_761_600)
+        XCTAssertEqual(usage.callsThisMonth, 0)
+        let elsewhere = ForecastLocation(latitude: -34.6, longitude: -58.4, name: "Buenos Aires")
+        _ = try await service.forecast(at: elsewhere, modelIDs: [])
+        XCTAssertEqual(usage.callsThisMonth, 1)
+        XCTAssertEqual(AccuWeatherUsage.month(Date(timeIntervalSince1970: 1_798_761_540)), "2026-12")
+        XCTAssertEqual(AccuWeatherUsage.month(Date(timeIntervalSince1970: 1_798_761_600)), "2027-01")
+    }
+
+    func testServerRemainingZeroStopsTheNetwork() async throws {
+        let recorder = RequestRecorder()
+        let clock = Clock(Date(timeIntervalSince1970: 1_797_163_200))
+        let usage = usage(clock: clock)
+        let service = try service(cache: AccuWeatherCache(), clock: clock, usage: usage, recorder: recorder, hourlyStatus: { _ in 403 }, remaining: { 0 })
+        await XCTAssertThrowsAsync(try await service.forecast(at: self.bariloche, modelIDs: []), AccuWeatherError.monthlyLimitReached)
+        var count = await recorder.requests.count
+        XCTAssertEqual(count, 1)
+        XCTAssertEqual(usage.remainingFromServer, 0)
+        let otherKey = try self.service(key: "another-key", cache: AccuWeatherCache(), clock: clock, usage: usage, recorder: recorder, remaining: { 41 })
+        _ = try await otherKey.forecast(at: bariloche, modelIDs: [])
+        XCTAssertEqual(usage.remainingFromServer, 41)
+        clock.now = clock.now.addingTimeInterval(24 * 3600)
+        let nextDay = try self.service(cache: AccuWeatherCache(), clock: clock, usage: usage, recorder: recorder, remaining: { 5 })
+        _ = try await nextDay.forecast(at: bariloche, modelIDs: [])
+        count = await recorder.requests.count
+        XCTAssertEqual(count, 5)
+    }
+
+    func testRememberedPlanLengthSurvivesARelaunch() async throws {
+        let usage = usage()
+        let first = try service(usage: usage, recorder: RequestRecorder(), hourlyStatus: { $0 > 12 ? 403 : 200 })
+        _ = try await first.forecast(at: bariloche, modelIDs: [])
+        let recorder = RequestRecorder()
+        let relaunched = try service(usage: usage, recorder: recorder, hourlyStatus: { $0 > 12 ? 403 : 200 })
+        _ = try await relaunched.forecast(at: bariloche, modelIDs: [])
+        let paths = await recorder.requests.compactMap { $0.url?.path }
+        XCTAssertEqual(paths, ["/locations/v1/cities/geoposition/search", "/forecasts/v1/hourly/12hour/5857"])
+    }
+
+    func testRememberedShortestLengthForbiddenDoesNotTryLongerOnes() async throws {
+        let usage = usage()
+        usage.storePlanHours(12, fingerprint: AccuWeatherUsage.fingerprint(apiKey))
+        let recorder = RequestRecorder()
+        let service = try service(usage: usage, recorder: recorder, hourlyStatus: { _ in 403 })
+        await XCTAssertThrowsAsync(try await service.forecast(at: self.bariloche, modelIDs: []), AccuWeatherError.forbidden)
+        let paths = await recorder.requests.compactMap { $0.url?.path }
+        XCTAssertEqual(paths, ["/locations/v1/cities/geoposition/search", "/forecasts/v1/hourly/12hour/5857"])
+    }
+
+    func testRememberedLengthStepsDownWhenForbidden() async throws {
+        let usage = usage()
+        usage.storePlanHours(72, fingerprint: AccuWeatherUsage.fingerprint(apiKey))
+        let recorder = RequestRecorder()
+        let service = try service(usage: usage, recorder: recorder, hourlyStatus: { $0 > 24 ? 403 : 200 })
+        _ = try await service.forecast(at: bariloche, modelIDs: [])
+        let paths = await recorder.requests.compactMap { $0.url?.path }
+        XCTAssertEqual(paths.dropFirst(), ["/forecasts/v1/hourly/72hour/5857", "/forecasts/v1/hourly/24hour/5857"])
+        XCTAssertEqual(usage.planHours(fingerprint: AccuWeatherUsage.fingerprint(apiKey)), 24)
+    }
+
+    func testFingerprintNeverContainsTheKey() {
+        for key in [apiKey, "abc", "0123456789abcdef", "0123456789abcdef0123456789abcdef"] {
+            let fingerprint = AccuWeatherUsage.fingerprint(key)
+            XCTAssertEqual(fingerprint.count, 16)
+            XCTAssertNotEqual(fingerprint, key)
+            XCTAssertFalse(fingerprint.contains(key), key)
+            XCTAssertTrue(fingerprint.allSatisfy(\.isHexDigit))
+        }
+        XCTAssertEqual(AccuWeatherUsage.fingerprint("abc"), "ba7816bf8f01cfea")
+        let usage = usage()
+        usage.storePlanHours(12, fingerprint: AccuWeatherUsage.fingerprint(apiKey))
+        let name = suites.last!
+        let stored = UserDefaults(suiteName: name)!.dictionaryRepresentation()
+        for (key, value) in stored where key.hasPrefix("accuweather.") {
+            XCTAssertFalse(key.contains(apiKey))
+            XCTAssertFalse("\(value)".contains(apiKey))
+        }
+    }
+
     func testForecastLifetimeIsClamped() {
         let now = Date(timeIntervalSince1970: 1_797_163_200)
-        XCTAssertEqual(AccuWeatherCache.forecastExpiry(nil, now: now), now.addingTimeInterval(30 * 60))
-        XCTAssertEqual(AccuWeatherCache.forecastExpiry(now.addingTimeInterval(60), now: now), now.addingTimeInterval(30 * 60))
+        XCTAssertEqual(AccuWeatherCache.forecastExpiry(nil, now: now), now.addingTimeInterval(60 * 60))
+        XCTAssertEqual(AccuWeatherCache.forecastExpiry(now.addingTimeInterval(60), now: now), now.addingTimeInterval(60 * 60))
         XCTAssertEqual(AccuWeatherCache.forecastExpiry(now.addingTimeInterval(3600), now: now), now.addingTimeInterval(3600))
         XCTAssertEqual(AccuWeatherCache.forecastExpiry(now.addingTimeInterval(60 * 24 * 3600), now: now), now.addingTimeInterval(14 * 24 * 3600))
     }
@@ -181,11 +333,11 @@ final class AccuWeatherForecastServiceTests: XCTestCase {
     }
 
     func testBrokenResponses() async throws {
-        let notJSON = AccuWeatherForecastService(apiKey: { "k" }, language: { "en" }, cache: AccuWeatherCache(), delays: []) { request in
+        let notJSON = AccuWeatherForecastService(apiKey: { "k" }, language: { "en" }, cache: AccuWeatherCache(), usage: usage(), delays: []) { request in
             (Data("not json".utf8), Self.response(request.url, 200))
         }
         await XCTAssertThrowsAsync(try await notJSON.forecast(at: self.bariloche, modelIDs: []), AccuWeatherError.invalidResponse)
-        let nowhere = AccuWeatherForecastService(apiKey: { "k" }, language: { "en" }, cache: AccuWeatherCache(), delays: []) { request in
+        let nowhere = AccuWeatherForecastService(apiKey: { "k" }, language: { "en" }, cache: AccuWeatherCache(), usage: usage(), delays: []) { request in
             (Data("[]".utf8), Self.response(request.url, 200))
         }
         await XCTAssertThrowsAsync(try await nowhere.forecast(at: self.bariloche, modelIDs: []), AccuWeatherError.locationNotFound)
@@ -200,11 +352,11 @@ final class AccuWeatherForecastServiceTests: XCTestCase {
     }
 
     func testSearchIsLeftToOtherProviders() async {
-        await XCTAssertThrowsAsync(try await AccuWeatherForecastService(apiKey: { "k" }).searchPlaces("Bariloche"), AccuWeatherError.searchUnavailable)
+        await XCTAssertThrowsAsync(try await AccuWeatherForecastService(apiKey: { "k" }, usage: usage()).searchPlaces("Bariloche"), AccuWeatherError.searchUnavailable)
     }
 
     func testDescribesItsModel() {
-        let provider = AccuWeatherForecastService(apiKey: { nil })
+        let provider = AccuWeatherForecastService(apiKey: { nil }, usage: usage())
         XCTAssertEqual(provider.providerName, "AccuWeather")
         XCTAssertEqual(provider.providerShortName, "AW")
         XCTAssertEqual(provider.availableModels.map(\.id), ["accuweather"])
