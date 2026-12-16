@@ -370,13 +370,27 @@ final class AccuWeatherForecastServiceTests: XCTestCase {
         XCTAssertEqual(AccuWeatherForecastService.apiKeyURL.absoluteString, "https://developer.accuweather.com")
     }
 
-    func testRegisteredAloneItIsTheCurrentProvider() {
+    func testItIsUsedOnlyWhenTurnedOnWithAKey() throws {
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: "accuweather-registry-\(UUID().uuidString)"))
+        let previousStore = ForecastProviderKeys.store
+        ForecastProviderKeys.store = InMemoryForecastProviderKeyStore()
         ForecastProviderRegistry.removeAllProviders()
-        ForecastProviderRegistry.register(AccuWeatherForecastService.option(apiKey: { nil }))
-        defer { ForecastProviderRegistry.removeAllProviders() }
-        XCTAssertEqual(ForecastProviderRegistry.options.map(\.id), ["accuweather"])
-        XCTAssertEqual(ForecastProviderRegistry.options.map(\.name), ["AccuWeather"])
-        XCTAssertTrue(ForecastProviderRegistry.current is AccuWeatherForecastService)
+        ForecastProviderRegistry.register(AccuWeatherForecastService.option)
+        defer {
+            ForecastProviderRegistry.removeAllProviders()
+            ForecastProviderKeys.store = previousStore
+        }
+        let option = try XCTUnwrap(ForecastProviderRegistry.options.first)
+        XCTAssertEqual(option.id, "accuweather")
+        XCTAssertTrue(option.requiresAPIKey)
+        XCTAssertFalse(option.isMixable)
+        XCTAssertEqual(option.apiKeyURL, AccuWeatherForecastService.apiKeyURL)
+        XCTAssertEqual(option.logo?.link, AccuWeatherForecastService.attributionURL)
+        XCTAssertFalse(ForecastProviderRegistry.current(in: defaults) is AccuWeatherForecastService)
+        ForecastProviderRegistry.setEnabled("accuweather", true, in: defaults)
+        XCTAssertFalse(ForecastProviderRegistry.current(in: defaults) is AccuWeatherForecastService)
+        ForecastProviderKeys.setAPIKey("test-key", for: "accuweather")
+        XCTAssertTrue(ForecastProviderRegistry.current(in: defaults) is AccuWeatherForecastService)
     }
 
     func testEveryModelHasASummaryInEveryLanguage() {

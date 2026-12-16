@@ -50,8 +50,19 @@ public struct AccuWeatherForecastService: ForecastProviding {
     public static let attributionURL = URL(string: "https://www.accuweather.com")!
     public static let apiKeyURL = URL(string: "https://developer.accuweather.com")!
 
+    public static let logo = ForecastProviderLogo(imageName: logoImageName, bundle: logoBundle, link: attributionURL, accessibilityLabel: "AccuWeather")
+
+    public static let option = option(apiKey: { ForecastProviderKeys.apiKey(for: providerID) })
+
     public static func option(apiKey: @escaping @Sendable () -> String?) -> ForecastProviderOption {
-        ForecastProviderOption(id: providerID, name: "AccuWeather") { AccuWeatherForecastService(apiKey: apiKey) }
+        ForecastProviderOption(
+            id: providerID,
+            name: "AccuWeather",
+            requiresAPIKey: true,
+            isMixable: false,
+            apiKeyURL: apiKeyURL,
+            logo: logo
+        ) { AccuWeatherForecastService(apiKey: apiKey) }
     }
 
     public var providerName: String { "AccuWeather" }
