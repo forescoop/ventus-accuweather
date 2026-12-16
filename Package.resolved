@@ -1,0 +1,24 @@
+{
+  "originHash" : "97f009f42bb5ee91b984f2c297a4cc6e41745593a1d7cb0a49022635472332c8",
+  "pins" : [
+    {
+      "identity" : "lottie-spm",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/airbnb/lottie-spm.git",
+      "state" : {
+        "revision" : "0aff16288f8dc1e3dab35cbf5cf45979673fd3df",
+        "version" : "4.6.1"
+      }
+    },
+    {
+      "identity" : "ventus-core",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/forescoop/ventus-core.git",
+      "state" : {
+        "branch" : "dev",
+        "revision" : "3feb1ff71eeb63304590b11fb76b84e1b26e9032"
+      }
+    }
+  ],
+  "version" : 3
+}
