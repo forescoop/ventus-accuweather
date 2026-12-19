@@ -136,7 +136,6 @@ open class AccuWeatherClient(
     protected open suspend fun send(url: HttpUrl, apiKey: String): AccuWeatherResponse = withContext(Dispatchers.IO) {
         val request = Request.Builder().url(url)
             .header("Authorization", "Bearer $apiKey")
-            .header("Accept-Encoding", "gzip,deflate")
             .header("Accept", "application/json")
             .build()
         http.newCall(request).execute().use { response ->
