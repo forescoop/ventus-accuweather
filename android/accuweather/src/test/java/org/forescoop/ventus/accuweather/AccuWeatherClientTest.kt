@@ -98,7 +98,7 @@ class AccuWeatherClientTest {
         assertEquals("Sun, 13 Dec 2026 13:00:00 GMT", response.expires)
         val request = requests.single()
         assertEquals("Bearer $apiKey", request.header("Authorization"))
-        assertEquals("gzip,deflate", request.header("Accept-Encoding"))
+        assertNull(request.header("Accept-Encoding"))
         assertFalse(apiKey in request.url.toString())
     }
 
